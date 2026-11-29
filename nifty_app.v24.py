@@ -128,6 +128,14 @@ TUNABLES = [
      "At most this many long (or short) buying ideas per day; repeats after a run mostly failed"),
     ("BUY_TARGET_CAP_ATR", "Buying target cap (× avg range)", float, 1.0, 20.0, 0.5,
      "Nearer targets for option-buying ideas - hit more often before the move fades"),
+    ("EXPIRY_SPIKE", "Expiry spike alerts (1 = on)", int, 0, 1, 1,
+     "Expiry day: cheap OTM option at the OI wall where OI falls and premium rises (writers covering)"),
+    ("EXPIRY_SPIKE_FROM", "Expiry spike alerts from", "time", None, None, None,
+     "Expiry-spike alerts start at this candle close (most spikes come 13:30-15:00)"),
+    ("SPIKE_PREM_MAX", "Expiry spike max premium (Rs)", float, 2.0, 100.0, 1.0,
+     "Only options at or below this premium (Nifty Rs; scaled for Bank Nifty / Sensex)"),
+    ("SPIKE_OI_DROP_PCT", "Expiry spike OI drop (%)", float, 0.5, 30.0, 0.5,
+     "The strike's OI must fall at least this much inside the 5-min candle"),
 ]
 
 DEFAULTS = {
@@ -579,7 +587,8 @@ class Worker(QThread):
                     snap, sigs = ev[1], ev[2]
                     self.snap.emit(snap, sigs)
                     if self.mode == "live" and self.sound and sigs and not snap.get("_restored"):
-                        engine.beep(sigs[0]["kind"])
+                        kinds = [g["kind"] for g in sigs]
+                        engine.beep("EXPIRY SPIKE" if "EXPIRY SPIKE" in kinds else kinds[0])
                 elif kind == "done":
                     self.done.emit(ev[1])
                 if self.stop_event.is_set() and self.mode != "live":
@@ -919,7 +928,7 @@ class ChartWidget(QWidget):
     """Candles + OI levels. Scroll = zoom, drag = pan, double-click = reset,
     click a marker (or a candle with a signal) = select it and draw its entry / stop / target."""
     MARKED = ("BREAKDOWN", "BREAKOUT", "REJECTION", "BOUNCE", "REVERSAL UP", "REVERSAL DOWN",
-              "OR BREAKOUT", "OR BREAKDOWN", "SELL CE", "SELL PE", "BIG MONEY")
+              "OR BREAKOUT", "OR BREAKDOWN", "SELL CE", "SELL PE", "BIG MONEY", "EXPIRY SPIKE")
     signal_clicked = Signal(object)          # signal dict, or None to clear
     view_changed = Signal()
 
@@ -3640,11 +3649,14 @@ class MainWindow(QMainWindow):
             self.log_line(f"{s['kind']} @ {s['price']:,.2f} - {s['text']}")
         trade = [s for s in sigs if s.get("plan")]
         self.ideas.announce(trade)
-        big = [s for s in sigs if s["kind"] == "BIG MONEY"]        # always announced, like trade ideas
+        big = [s for s in sigs if s["kind"] == "EXPIRY SPIKE"] + \
+              [s for s in sigs if s["kind"] == "BIG MONEY"]        # always announced, like trade ideas
         if self.settings["notify"] and (trade or big or (self.settings["notify_all"] and sigs)):
             s = (trade or big or sigs)[0]
             title = f"{s['kind']}" + (f" · grade {s['grade']}" if s.get("plan") else "") + f" @ {s['price']:,.0f}"
             body = s.get("option") or s.get("trade") or s["text"]
+            if s["kind"] == "EXPIRY SPIKE":
+                body += "\n" + s["text"]
             sh = (s.get("plan") or {}).get("short")
             if sh:
                 body += f"\nor SELL {sh['strike']:,.0f} {sh['opt']} @ ~Rs {sh['prem']:,.1f}"

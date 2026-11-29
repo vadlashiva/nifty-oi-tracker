@@ -73,6 +73,19 @@ VIX_JUMP_PCT = 3.0           # % rise in VIX between snapshots that triggers a c
 BIG_MONEY = 1                # 1 = flag big-player activity at single strikes, 0 = off
 BIG_OI_JUMP = 30000          # contracts: min 5-min OI change at ONE strike (Nifty; scaled for the other indices)
 BIG_MAX_LISTED = 3           # strikes listed per alert, biggest first
+# Expiry-day spike alert (added 29 Nov 2026): on expiry day after EXPIRY_SPIKE_FROM, flag a cheap OTM option at
+# the OI wall when the index moves toward it AND that strike's OI falls while its premium rises (writers covering).
+# Information only - a lottery-size candidate, not a graded trade idea.
+EXPIRY_SPIKE = 1             # 1 = on, 0 = off
+EXPIRY_SPIKE_FROM = 1330     # HHMM: alerts start from this candle close (most expiry spikes come 13:30-15:00)
+EXPIRY_SPIKE_TO = 1515       # HHMM: no alerts after this candle close
+SPIKE_MIN_DIST = 50          # points OTM (Nifty; scaled for the other indices): nearest strike considered
+SPIKE_MAX_DIST = 150         # points OTM: farthest strike considered
+SPIKE_PREM_MIN = 5.0         # Rs (Nifty; scaled): cheapest premium considered
+SPIKE_PREM_MAX = 20.0        # Rs (Nifty; scaled): dearest premium considered
+SPIKE_OI_DROP_PCT = 3.0      # %: the strike's OI must fall at least this much inside the 5-min candle
+SPIKE_WALL_SHARE = 0.5       # the strike's OI must be at least this share of the biggest OTM OI on that side
+SPIKE_COOLDOWN_MIN = 15      # minutes before the same strike can alert again
 BREAK_MIN = 10               # points: a 5-min close must be at least this far through a level to count as a break
 BREAK_COOLDOWN_MIN = 30      # minutes: no repeat BREAKOUT/BREAKDOWN on the same level inside this window
 LEVEL_STICKY = 60            # points: keep a support/resistance level while price is within this distance of it
@@ -1508,6 +1521,71 @@ def big_money_text(e):
     return s + f': {e["what"]}'
 
 
+# --------------------------------------------------------------------------- expiry-day spike candidates
+def _hhmm(v):
+    return dt.time(int(v) // 100, int(v) % 100)
+
+
+def expiry_spike(prev, cur, move):
+    """Expiry-day short-covering candidates, at most one per side.
+    A candidate is a cheap OTM strike (SPIKE_MIN_DIST..SPIKE_MAX_DIST from spot, premium SPIKE_PREM_MIN..MAX)
+    that is an OI wall (OI >= SPIKE_WALL_SHARE of the biggest OTM OI on that side) where, inside this candle,
+    the index moved toward it by PRICE_MOVE_MIN or more, the strike's OI fell by SPIKE_OI_DROP_PCT or more and
+    its premium rose. That is option writers buying back - the move that turns Rs 10 into Rs 30 on expiry.
+    Only on the expiry day itself, between EXPIRY_SPIKE_FROM and EXPIRY_SPIKE_TO."""
+    if not prev or not cur.get("candle") or not is_expiry_day(cur):
+        return []
+    t = cur["time"].time()
+    if not (_hhmm(EXPIRY_SPIKE_FROM) <= t <= _hhmm(EXPIRY_SPIKE_TO)):
+        return []
+    st, st_prev = cur["strikes"], prev["strikes"]
+    spot = cur["candle"]["close"]
+    out = []
+    for side, sign in (("ce", 1), ("pe", -1)):
+        if move * sign < PRICE_MOVE_MIN:              # index must be moving toward this side's strikes
+            continue
+        otm = [k for k in st_prev if 0 < (k - spot) * sign <= LEVEL_WINDOW]
+        if not otm:
+            continue
+        top = max(st_prev[k][side + "_oi"] for k in otm)
+        best = None
+        for k in otm:
+            if k not in st or not (SPIKE_MIN_DIST * SCALE <= (k - spot) * sign <= SPIKE_MAX_DIST * SCALE):
+                continue
+            p, v = st_prev[k], st[k]
+            oi0, oi1 = p[side + "_oi"], v[side + "_oi"]
+            l0, l1 = p.get(side + "_ltp") or 0, v.get(side + "_ltp") or 0
+            if oi0 <= 0 or top <= 0 or oi0 < SPIKE_WALL_SHARE * top:
+                continue
+            if not (SPIKE_PREM_MIN * SCALE <= l1 <= SPIKE_PREM_MAX * SCALE) or l0 <= 0 or l1 <= l0:
+                continue
+            drop = (oi0 - oi1) / oi0 * 100
+            if drop < SPIKE_OI_DROP_PCT:
+                continue
+            e = {"strike": k, "side": side, "direction": "bullish" if side == "ce" else "bearish",
+                 "oi0": oi0, "oi1": oi1, "drop_pct": drop, "ltp0": l0, "ltp1": l1,
+                 "dist": abs(k - spot), "wall_pct": oi0 / top * 100,
+                 "day_break": (side == "ce" and prev.get("day_high") and spot > prev["day_high"])
+                              or (side == "pe" and prev.get("day_low") and spot < prev["day_low"])}
+            # the wall (biggest OI) wins; on equal OI the strike nearer spot
+            if best is None or (oi0, -e["dist"]) > (best["oi0"], -best["dist"]):
+                best = e
+        if best:
+            out.append(best)
+    return out
+
+
+def expiry_spike_text(e):
+    who = "call" if e["side"] == "ce" else "put"
+    toward = "rising" if e["side"] == "ce" else "falling"
+    s = (f'{NAME} {toward} toward the {e["strike"]:,.0f} {e["side"].upper()} wall ({e["dist"]:,.0f} pts away): '
+         f'premium {e["ltp0"]:,.1f} -> {e["ltp1"]:,.1f}, OI {e["oi0"]:,.0f} -> {e["oi1"]:,.0f} '
+         f'(-{e["drop_pct"]:.0f}%) = {who} writers covering')
+    if e["day_break"]:
+        s += f', and the day\'s {"high" if e["side"] == "ce" else "low"} just broke'
+    return s
+
+
 # --------------------------------------------------------------------------- signal rules
 def _days_to_expiry(snap):
     return years_to_expiry(snap.get("expiry"), snap["time"]) * 365 if snap.get("time") else 99
@@ -1534,6 +1612,7 @@ def check_signals(prev, cur):
     cur["_break_log"] = dict((prev or {}).get("_break_log", {}))
     cur["_rev_done"] = dict((prev or {}).get("_rev_done", {}))
     cur["_sell_log"] = dict((prev or {}).get("_sell_log", {}))
+    cur["_spike_log"] = dict((prev or {}).get("_spike_log", {}))
     cur["_ideas_taken"] = dict((prev or {}).get("_ideas_taken", {}))
     cur["_open_ideas"] = _still_open((prev or {}).get("_open_ideas", []), cur)
     cur["pa"] = price_action(cur.get("candles") or ([cur["candle"]] if cur.get("candle") else []), cur.get("atr"))
@@ -2008,9 +2087,24 @@ def check_signals(prev, cur):
                 more = f" (+{len(ev) - BIG_MAX_LISTED} more)" if len(ev) > BIG_MAX_LISTED else ""
                 add("BIG MONEY", d, "; ".join(big_money_text(e) for e in ev[:BIG_MAX_LISTED]) + more, notes[d])
 
+    # 8d: EXPIRY SPIKE - expiry-day short-covering candidate (information only, like BIG MONEY).
+    if EXPIRY_SPIKE and not estimated:
+        for e in expiry_spike(prev, cur, move):
+            key = f'{e["side"]}{e["strike"]:.0f}'
+            last = cur["_spike_log"].get(key)
+            if last is not None and (cur["time"] - last).total_seconds() < SPIKE_COOLDOWN_MIN * 60:
+                continue
+            cur["_spike_log"][key] = cur["time"]
+            add("EXPIRY SPIKE", e["direction"], expiry_spike_text(e),
+                f"Lottery size only (1 lot). Book half at ~Rs {2 * e['ltp1']:,.1f} (2x), "
+                f"exit if the premium falls to ~Rs {0.6 * e['ltp1']:,.1f} (-40%). Most expiry OTM options end at zero.",
+                level=e["strike"],
+                option=f'BUY {e["strike"]:,.0f} {e["side"].upper()} @ ~Rs {e["ltp1"]:,.1f} (expiry spike candidate)')
+
     # 9: conflicting signals in one candle -> mark MIXED, downgrade any trade idea to C
     #    (level shifts are informational and do not count as a conflict)
-    dirs = {s["direction"] for s in sigs if s["kind"] not in ("LEVEL SHIFT", "MAX OI SHIFT", "BIG MONEY")}
+    dirs = {s["direction"] for s in sigs
+            if s["kind"] not in ("LEVEL SHIFT", "MAX OI SHIFT", "BIG MONEY", "EXPIRY SPIKE")}
     if {"bullish", "bearish"} <= dirs:
         for s in sigs:
             s["bias_note"] += " | MIXED signals this candle"
@@ -2555,6 +2649,9 @@ def beep(kind):
         if kind in ("BREAKDOWN", "BREAKOUT"):
             for _ in range(3):
                 winsound.Beep(1200, 180)
+        elif kind == "EXPIRY SPIKE":
+            for f in (900, 1200, 1500, 1800):
+                winsound.Beep(f, 100)
         elif kind == "BIG MONEY":
             winsound.Beep(600, 120)
             winsound.Beep(1500, 120)
