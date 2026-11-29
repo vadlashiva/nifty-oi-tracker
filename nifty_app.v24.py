@@ -511,6 +511,8 @@ class StockScanDialog(QDialog):
         self._reset()
         self.show_result(res)
         p = self.parent()
+        if p is not None and hasattr(p, "update_scan_button"):
+            p.update_scan_button(res)
         if p is not None and hasattr(p, "log_line"):
             pk = res.get("pick")
             p.log_line("Stock scan: " + (f"one name with steam - {pk['symbol']} (close {pk['close']:,.2f}, "
@@ -3149,6 +3151,7 @@ class MainWindow(QMainWindow):
         self.scan_btn.setToolTip("Daily Nifty 50 F&O breakout scan: one stock with steam, trigger and invalidation (Ctrl+K)")
         self.scan_btn.clicked.connect(self.show_stock_scan)
         h.addWidget(self.scan_btn)
+        self.update_scan_button(stock_scan.latest_saved(self.settings["data_dir"]))
         b = QToolButton()
         b.setText("Settings")
         b.setToolTip("Settings and signal rules")
@@ -3909,15 +3912,36 @@ class MainWindow(QMainWindow):
         self.scan_dlg.show(); self.scan_dlg.raise_(); self.scan_dlg.activateWindow()
 
     def maybe_auto_scan(self):
-        """Once per weekday after 15:45 (after the close), run the stock scan in the background."""
+        """Weekdays: run the stock scan in the background as soon as the app is open (pre-market / intraday it
+        uses the last completed daily close), and once more after 15:45 so the evening list has today's close."""
         now = dt.datetime.now()
-        if now.weekday() >= 5 or (now.hour, now.minute) < (15, 45):
+        if now.weekday() >= 5:
             return
+        evening = (now.hour, now.minute) >= (15, 45)
         f = os.path.join(self.settings["data_dir"], f"stock_scan_{now:%Y-%m-%d}.json")
-        if os.path.exists(f) or getattr(self, "_scan_auto_day", None) == now.date():
+        if os.path.exists(f):
+            if not evening:
+                return
+            ran = dt.datetime.fromtimestamp(os.path.getmtime(f))
+            if (ran.hour, ran.minute) >= (15, 31):
+                return                                  # today's close is already in it
+        key = (now.date(), evening)
+        if getattr(self, "_scan_auto_key", None) == key:
             return
-        self._scan_auto_day = now.date()
+        self._scan_auto_key = key
         self.show_stock_scan(auto=True)
+
+    def update_scan_button(self, res):
+        """Put the scan's one name on the toolbar button, with the date it was scanned."""
+        if not res or not hasattr(self, "scan_btn"):
+            return
+        pk = res.get("pick")
+        when = (res.get("run_at") or "")[:10]
+        try:
+            when = dt.date.fromisoformat(when).strftime("%d %b")
+        except ValueError:
+            pass
+        self.scan_btn.setText(f"Steam: {pk['symbol']} ({when})" if pk else f"Stock scan: none ({when})")
 
     def show_idea_charts(self):
         self.idea_win.show()
